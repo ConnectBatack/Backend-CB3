@@ -92,7 +92,9 @@ class LocalStorageManager:
                     img.verify()
                 with Image.open(io.BytesIO(data)) as img:
                     width, height = img.size
-            except (UnidentifiedImageError, OSError) as exc:
+            except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+                # DecompressionBombError : image géante (plus de ~179 millions de pixels) qui
+                # saturerait la mémoire. Refus propre (400) au lieu d'une erreur 500.
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Le fichier image est corrompu ou invalide.",

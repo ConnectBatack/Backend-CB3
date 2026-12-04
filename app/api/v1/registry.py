@@ -36,6 +36,14 @@ from app.services.ledger_service import (
 router = APIRouter(prefix="/registry", tags=["Registre financier chaîné"])
 
 
+def _csv_safe(value: object) -> str:
+    """Neutralise les formules (=, +, -, @, tabulation) : sinon Excel les exécute à l'ouverture du CSV."""
+    text = "" if value is None else str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
 def _resolved_to_out(item: dict) -> LedgerEntryOut:
     e: LedgerEntry = item["entry"]
     return LedgerEntryOut(
@@ -249,15 +257,15 @@ async def export_registry(
             [
                 e.entry_number,
                 e.entry_date.isoformat(),
-                e.label,
-                e.account,
+                _csv_safe(e.label),
+                _csv_safe(e.account),
                 e.direction.value,
                 str(e.amount),
                 e.currency.value,
                 str(e.amount_eur_equiv),
                 str(e.amount_fcfa_equiv),
                 item["effective_status"].value,
-                e.receipt_number or "",
+                _csv_safe(e.receipt_number),
                 e.previous_hash,
                 e.entry_hash,
             ]
