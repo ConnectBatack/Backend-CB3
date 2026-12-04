@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     # Proxy & Rate limiting
     TRUST_PROXY_HEADERS: bool = False
     TRUSTED_PROXIES: str = "127.0.0.1,::1"
+    # Secret partagé avec le site Next.js (BACKEND_PROXY_SECRET côté site). Quand une requête
+    # porte ce secret, l'adresse du visiteur transmise par le site (X-CB3-Client-IP) est utilisée
+    # pour les limites de requêtes. Vide : fonction désactivée.
+    SITE_PROXY_SECRET: str = ""
     LOGIN_MAX_ATTEMPTS: int = 5
     LOGIN_WINDOW_SECONDS: int = 900
 
@@ -104,6 +108,8 @@ class Settings(BaseSettings):
         """Vérifications strictes au démarrage (refus des valeurs publiées ou non sûres en production)."""
         if self.APP_ENV != "test" and self.SECRET_KEY in FORBIDDEN_SECRETS:
             raise RuntimeError("SECRET_KEY utilise une valeur déjà publiée : générez une nouvelle clé aléatoire.")
+        if self.SITE_PROXY_SECRET and len(self.SITE_PROXY_SECRET) < 32:
+            raise RuntimeError("SITE_PROXY_SECRET doit contenir au moins 32 caractères (ou rester vide).")
         if self.ADMIN_DEFAULT_PASSWORD and (
             self.ADMIN_DEFAULT_PASSWORD in FORBIDDEN_PASSWORDS
             or self.ADMIN_DEFAULT_PASSWORD.startswith("CHANGE_ME")

@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import ipaddress
 import time
 from collections import defaultdict, deque
@@ -108,20 +109,56 @@ def _is_trusted_proxy(direct_ip: str, trusted: set[str]) -> bool:
     return False
 
 
+def _valid_ip(value: str) -> str | None:
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except ValueError:
+        return None
+
+
+def _site_forwarded_ip(request: Request) -> str | None:
+    """Adresse du visiteur transmise par le site Next.js, seulement si le secret partagé est correct."""
+    secret = get_settings().SITE_PROXY_SECRET
+    if not secret:
+        return None
+    sent = request.headers.get("x-cb3-proxy-secret", "")
+    if not sent or not hmac.compare_digest(sent.encode(), secret.encode()):
+        return None
+    return _valid_ip(request.headers.get("x-cb3-client-ip", ""))
+
+
 def client_ip(request: Request) -> str:
     """
     Extrait l'IP du client.
-    N'accepte X-Forwarded-For que si TRUST_PROXY_HEADERS=true et que l'émetteur
-    direct est dans TRUSTED_PROXIES (IP exacte ou sous-réseau CIDR).
+
+    1) Si la requête vient du site Next.js (secret SITE_PROXY_SECRET correct), on prend
+       l'adresse du visiteur qu'il transmet (X-CB3-Client-IP).
+    2) Sinon, X-Forwarded-For n'est lu que si TRUST_PROXY_HEADERS=true et que l'émetteur
+       direct est dans TRUSTED_PROXIES. On parcourt alors la liste DE DROITE À GAUCHE en
+       sautant les proxys de confiance : la première adresse non fiable est celle du client.
+       Les adresses de gauche sont écrites par le client lui-même et ne sont jamais crues
+       (un client pouvait auparavant choisir sa propre adresse et contourner les limites).
     """
     settings = get_settings()
     direct_ip = request.client.host if request.client else "unknown"
+
+    site_ip = _site_forwarded_ip(request)
+    if site_ip:
+        return site_ip
+
     if not settings.TRUST_PROXY_HEADERS:
         return direct_ip
     trusted = settings.trusted_proxies_set
-    if trusted and not _is_trusted_proxy(direct_ip, trusted):
+    if not trusted or not _is_trusted_proxy(direct_ip, trusted):
         return direct_ip
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return direct_ip
+
+    forwarded = request.headers.get("x-forwarded-for", "")
+    chain = [part.strip() for part in forwarded.split(",") if part.strip()]
+    current = direct_ip
+    while chain and _is_trusted_proxy(current, trusted):
+        candidate = _valid_ip(chain.pop())
+        if candidate is None:
+            # Valeur illisible : on s'arrête sur le dernier relais connu.
+            return current
+        current = candidate
+    return current
