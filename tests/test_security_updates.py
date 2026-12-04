@@ -4,6 +4,8 @@ Chaque test correspond à une faille trouvée lors des tests OWASP / NIST du 03/
 """
 
 import io
+import struct
+import zlib
 from decimal import Decimal
 
 import pytest
@@ -19,10 +21,25 @@ from tests.conftest import login_as
 SECRET = "secret_partage_site_backend_au_moins_32_caracteres"
 
 
-def _png(width: int = 20, height: int = 20, mode: str = "RGB") -> bytes:
+def _png(width: int = 20, height: int = 20) -> bytes:
     buf = io.BytesIO()
-    Image.new(mode, (width, height)).save(buf, "PNG")
+    Image.new("RGB", (width, height)).save(buf, "PNG")
     return buf.getvalue()
+
+
+def _png_bomb(width: int = 40000, height: int = 40000) -> bytes:
+    """En-tête PNG annonçant une image géante, sans l'allouer en mémoire (quelques octets)."""
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 1, 0, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(b"\x00" * 64))
+        + chunk(b"IEND", b"")
+    )
 
 
 def _request(direct_ip: str, headers: dict[str, str]) -> Request:
@@ -284,7 +301,8 @@ async def test_member_can_still_manage_photos(client: AsyncClient, staff_users):
 @pytest.mark.asyncio
 async def test_decompression_bomb_rejected_cleanly(client: AsyncClient, staff_users):
     membre_h = await login_as(client, "membre@batack.org", "MembrePass2026!")
-    bomb = _png(40000, 40000, mode="1")
+    bomb = _png_bomb()
+    assert len(bomb) < 200
     resp = await client.post(
         "/api/v1/media/upload",
         headers=membre_h,
