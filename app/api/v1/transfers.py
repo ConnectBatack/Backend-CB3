@@ -60,7 +60,9 @@ async def create_transfer(
 
     ip = client_ip(request)
     async with ledger_write_lock(db):
-        # Un transfert = une écriture de sortie sur la source + une écriture d'entrée sur la destination
+        # Un transfert = une écriture de sortie sur la source + une écriture d'entrée sur la destination.
+        # Les deux sont « à contresigner » comme les dépenses : une seule personne ne peut pas
+        # déplacer de l'argent sans le contrôle d'une deuxième (règle des deux signatures).
         await create_ledger_entry(
             db,
             entry_date=payload.transfer_date,
@@ -69,7 +71,7 @@ async def create_transfer(
             direction=LedgerDirection.SORTIE,
             amount=payload.amount,
             currency=payload.currency,
-            initial_status=LedgerStatus.VALIDEE,
+            initial_status=LedgerStatus.A_CONTRESIGNER,
             project_id=payload.source_project_id,
             transfer_id=transfer.id,
             actor=current_user,
@@ -83,7 +85,7 @@ async def create_transfer(
             direction=LedgerDirection.ENTREE,
             amount=payload.amount,
             currency=payload.currency,
-            initial_status=LedgerStatus.VALIDEE,
+            initial_status=LedgerStatus.A_CONTRESIGNER,
             project_id=payload.destination_project_id,
             transfer_id=transfer.id,
             actor=current_user,
@@ -131,7 +133,7 @@ async def mark_transfer_repaid(
             direction=LedgerDirection.SORTIE,
             amount=transfer.amount,
             currency=transfer.currency,
-            initial_status=LedgerStatus.VALIDEE,
+            initial_status=LedgerStatus.A_CONTRESIGNER,
             project_id=transfer.destination_project_id,
             transfer_id=transfer.id,
             actor=current_user,
@@ -145,7 +147,7 @@ async def mark_transfer_repaid(
             direction=LedgerDirection.ENTREE,
             amount=transfer.amount,
             currency=transfer.currency,
-            initial_status=LedgerStatus.VALIDEE,
+            initial_status=LedgerStatus.A_CONTRESIGNER,
             project_id=transfer.source_project_id,
             transfer_id=transfer.id,
             actor=current_user,

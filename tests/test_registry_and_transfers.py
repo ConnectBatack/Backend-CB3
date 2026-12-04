@@ -120,6 +120,21 @@ async def test_concurrent_ledger_entries_succeed(client: AsyncClient, staff_user
 async def test_transfers_create_paired_ledger_entries_and_repay(client: AsyncClient, staff_users, db_session):
     tres_h = await login_as(client, "tresorier@batack.org", "TresorierPass2026!")
     enc_h = await login_as(client, "encadrant@batack.org", "EncadrantPass2026!")
+    admin_h = await login_as(client, "admin@batack.org", "AdminPass2026!")
+
+    async def contresigner_transfert(transfer_id: str) -> None:
+        entries = (await client.get("/api/v1/registry/entries", headers=admin_h)).json()["items"]
+        en_attente = [
+            e for e in entries
+            if e["transfer_id"] == transfer_id and e["status"] == LedgerStatus.A_CONTRESIGNER.value
+        ]
+        assert len(en_attente) == 2
+        # Le trésorier ne peut pas contresigner son propre transfert
+        refus = await client.post(f"/api/v1/registry/entries/{en_attente[0]['id']}/validate", headers=tres_h)
+        assert refus.status_code == 403
+        for e in en_attente:
+            ok = await client.post(f"/api/v1/registry/entries/{e['id']}/validate", headers=admin_h)
+            assert ok.status_code == 200
 
     tr = await client.post(
         "/api/v1/transfers",
@@ -136,6 +151,11 @@ async def test_transfers_create_paired_ledger_entries_and_repay(client: AsyncCli
     assert tr.status_code == 201
     tid = tr.json()["id"]
 
+    # Tant que le transfert n'est pas contresigné, les soldes ne bougent pas
+    avant = (await client.get("/api/v1/registry/summary", headers=enc_h)).json()
+    assert "Banque du COVIDEBA" not in avant["balances_by_account_eur"]
+    await contresigner_transfert(tid)
+
     # Les soldes par compte reflètent -500 en Banque et +500 en Caisse
     summary = (await client.get("/api/v1/registry/summary", headers=enc_h)).json()
     assert summary["balances_by_account_eur"]["Banque du COVIDEBA"] == "-500.00"
@@ -146,8 +166,10 @@ async def test_transfers_create_paired_ledger_entries_and_repay(client: AsyncCli
     repaid = await client.post(f"/api/v1/transfers/{tid}/repay", headers=tres_h)
     assert repaid.status_code == 200
     assert repaid.json()["is_repaid"] is True
+    await contresigner_transfert(tid)
 
     summary_after = (await client.get("/api/v1/registry/summary", headers=enc_h)).json()
     assert Decimal(summary_after["balances_by_account_eur"]["Banque du COVIDEBA"]) == Decimal("0.00")
     assert Decimal(summary_after["balances_by_account_eur"]["Caisse"]) == Decimal("0.00")
-    assert (await db_session.execute(select(LedgerEntry))).scalars().all().__len__() == 4
+    # 4 opérations (transfert aller + remboursement) + 4 écritures de contresignature
+    assert (await db_session.execute(select(LedgerEntry))).scalars().all().__len__() == 8
