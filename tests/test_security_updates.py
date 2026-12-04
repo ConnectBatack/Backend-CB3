@@ -4,6 +4,7 @@ Chaque test correspond à une faille trouvée lors des tests OWASP / NIST du 03/
 """
 
 import io
+from decimal import Decimal
 
 import pytest
 from httpx import AsyncClient
@@ -12,6 +13,7 @@ from starlette.requests import Request
 
 from app.core.config import get_settings
 from app.core.rate_limit import client_ip
+from app.models.enums import LedgerStatus
 from tests.conftest import login_as
 
 SECRET = "secret_partage_site_backend_au_moins_32_caracteres"
@@ -92,6 +94,128 @@ def test_client_ip_site_header_ignored_when_secret_disabled(proxy_settings, monk
     monkeypatch.setattr(proxy_settings, "SITE_PROXY_SECRET", "")
     req = _request("34.120.0.1", {"X-CB3-Proxy-Secret": "", "X-CB3-Client-IP": "203.0.113.50"})
     assert client_ip(req) == "34.120.0.1"
+
+
+def test_short_site_secret_refused_at_startup(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "SITE_PROXY_SECRET", "trop-court")
+    with pytest.raises(RuntimeError):
+        settings.validate_startup_security()
+
+
+# --- G4 : transferts contresignés, les deux écritures ensemble ------------------------------
+
+
+async def _create_transfer(client: AsyncClient, tres_h: dict[str, str]) -> str:
+    resp = await client.post(
+        "/api/v1/transfers",
+        headers=tres_h,
+        json={
+            "source_account": "Banque du COVIDEBA",
+            "destination_account": "Caisse",
+            "amount": "100.00",
+            "currency": "EUR",
+            "reason": "Avance pour essai",
+            "transfer_date": "2026-12-01",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["id"]
+
+
+async def _transfer_entries(client: AsyncClient, admin_h: dict[str, str], transfer_id: str) -> list[dict]:
+    items = (await client.get("/api/v1/registry/entries", headers=admin_h)).json()["items"]
+    return sorted((e for e in items if e["transfer_id"] == transfer_id), key=lambda e: e["entry_number"])
+
+
+async def _balances(client: AsyncClient, admin_h: dict[str, str]) -> dict[str, str]:
+    return (await client.get("/api/v1/registry/summary", headers=admin_h)).json()["balances_by_account_eur"]
+
+
+@pytest.mark.asyncio
+async def test_transfer_legs_are_validated_together(client: AsyncClient, staff_users):
+    tres_h = await login_as(client, "tresorier@batack.org", "TresorierPass2026!")
+    admin_h = await login_as(client, "admin@batack.org", "AdminPass2026!")
+    tid = await _create_transfer(client, tres_h)
+
+    legs = await _transfer_entries(client, admin_h, tid)
+    assert [e["status"] for e in legs] == [LedgerStatus.A_CONTRESIGNER.value] * 2
+    assert "Caisse" not in await _balances(client, admin_h)
+
+    # Contresigner l'ENTRÉE (2e écriture) contresigne aussi la sortie
+    assert (await client.post(f"/api/v1/registry/entries/{legs[1]['id']}/validate", headers=admin_h)).status_code == 200
+    legs = await _transfer_entries(client, admin_h, tid)
+    assert [e["status"] for e in legs] == [LedgerStatus.VALIDEE.value] * 2
+    balances = await _balances(client, admin_h)
+    assert Decimal(balances["Caisse"]) == Decimal("100.00")
+    assert Decimal(balances["Banque du COVIDEBA"]) == Decimal("-100.00")
+    # Plus rien à contresigner sur ce transfert
+    again = await client.post(f"/api/v1/registry/entries/{legs[0]['id']}/validate", headers=admin_h)
+    assert again.status_code == 409
+    integrity = (await client.get("/api/v1/registry/verify-integrity", headers=admin_h)).json()
+    assert integrity["valid"] is True
+
+
+@pytest.mark.asyncio
+async def test_transfer_legs_are_rejected_together_and_cannot_be_repaid(client: AsyncClient, staff_users):
+    tres_h = await login_as(client, "tresorier@batack.org", "TresorierPass2026!")
+    admin_h = await login_as(client, "admin@batack.org", "AdminPass2026!")
+    tid = await _create_transfer(client, tres_h)
+    legs = await _transfer_entries(client, admin_h, tid)
+
+    rej = await client.post(
+        f"/api/v1/registry/entries/{legs[0]['id']}/reject", headers=admin_h, json={"reason": "Pas de pièce"}
+    )
+    assert rej.status_code == 200
+    legs = await _transfer_entries(client, admin_h, tid)
+    assert [e["status"] for e in legs] == [LedgerStatus.REJETEE.value] * 2
+    assert "Caisse" not in await _balances(client, admin_h)
+    assert (await client.post(f"/api/v1/transfers/{tid}/repay", headers=tres_h)).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_repayment_requires_countersigned_transfer(client: AsyncClient, staff_users):
+    tres_h = await login_as(client, "tresorier@batack.org", "TresorierPass2026!")
+    tid = await _create_transfer(client, tres_h)
+    # Transfert encore en attente : on ne rembourse pas un transfert qui n'a pas eu lieu
+    assert (await client.post(f"/api/v1/transfers/{tid}/repay", headers=tres_h)).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_rejected_repayment_can_be_requested_again(client: AsyncClient, staff_users):
+    tres_h = await login_as(client, "tresorier@batack.org", "TresorierPass2026!")
+    admin_h = await login_as(client, "admin@batack.org", "AdminPass2026!")
+    tid = await _create_transfer(client, tres_h)
+    legs = await _transfer_entries(client, admin_h, tid)
+    await client.post(f"/api/v1/registry/entries/{legs[0]['id']}/validate", headers=admin_h)
+
+    first = await client.post(f"/api/v1/transfers/{tid}/repay", headers=tres_h)
+    assert first.status_code == 200
+    assert first.json()["is_repaid"] is False
+    # Une 2e demande pendant que la 1re attend : refusée
+    assert (await client.post(f"/api/v1/transfers/{tid}/repay", headers=tres_h)).status_code == 409
+
+    legs = await _transfer_entries(client, admin_h, tid)
+    repay_leg = legs[2]
+    rej = await client.post(
+        f"/api/v1/registry/entries/{repay_leg['id']}/reject", headers=admin_h, json={"reason": "Argent pas revenu"}
+    )
+    assert rej.status_code == 200
+    transfers = (await client.get("/api/v1/transfers", headers=admin_h)).json()
+    assert next(t for t in transfers if t["id"] == tid)["is_repaid"] is False
+
+    # Remboursement rejeté : il peut être redemandé, puis contresigné
+    second = await client.post(f"/api/v1/transfers/{tid}/repay", headers=tres_h)
+    assert second.status_code == 200
+    legs = await _transfer_entries(client, admin_h, tid)
+    assert len(legs) == 6
+    assert (await client.post(f"/api/v1/registry/entries/{legs[4]['id']}/validate", headers=admin_h)).status_code == 200
+    transfers = (await client.get("/api/v1/transfers", headers=admin_h)).json()
+    assert next(t for t in transfers if t["id"] == tid)["is_repaid"] is True
+    balances = await _balances(client, admin_h)
+    assert Decimal(balances["Caisse"]) == Decimal("0.00")
+    assert Decimal(balances["Banque du COVIDEBA"]) == Decimal("0.00")
+    assert (await client.post(f"/api/v1/transfers/{tid}/repay", headers=tres_h)).status_code == 409
 
 
 # --- G3 / F3 : reçus des donateurs et justificatifs ----------------------------------------

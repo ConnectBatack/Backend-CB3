@@ -132,9 +132,12 @@ async def test_transfers_create_paired_ledger_entries_and_repay(client: AsyncCli
         # Le trésorier ne peut pas contresigner son propre transfert
         refus = await client.post(f"/api/v1/registry/entries/{en_attente[0]['id']}/validate", headers=tres_h)
         assert refus.status_code == 403
-        for e in en_attente:
-            ok = await client.post(f"/api/v1/registry/entries/{e['id']}/validate", headers=admin_h)
-            assert ok.status_code == 200
+        # Contresigner une écriture contresigne les deux écritures du transfert (sortie + entrée)
+        ok = await client.post(f"/api/v1/registry/entries/{en_attente[0]['id']}/validate", headers=admin_h)
+        assert ok.status_code == 200
+        apres = (await client.get("/api/v1/registry/entries", headers=admin_h)).json()["items"]
+        statuts = {e["id"]: e["status"] for e in apres}
+        assert all(statuts[e["id"]] == LedgerStatus.VALIDEE.value for e in en_attente)
 
     tr = await client.post(
         "/api/v1/transfers",
@@ -165,8 +168,11 @@ async def test_transfers_create_paired_ledger_entries_and_repay(client: AsyncCli
 
     repaid = await client.post(f"/api/v1/transfers/{tid}/repay", headers=tres_h)
     assert repaid.status_code == 200
-    assert repaid.json()["is_repaid"] is True
+    # Le remboursement n'est effectif qu'après contresignature
+    assert repaid.json()["is_repaid"] is False
     await contresigner_transfert(tid)
+    transfers = (await client.get("/api/v1/transfers", headers=enc_h)).json()
+    assert next(t for t in transfers if t["id"] == tid)["is_repaid"] is True
 
     summary_after = (await client.get("/api/v1/registry/summary", headers=enc_h)).json()
     assert Decimal(summary_after["balances_by_account_eur"]["Banque du COVIDEBA"]) == Decimal("0.00")

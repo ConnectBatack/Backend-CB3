@@ -18,7 +18,7 @@ from app.models.enums import (
     LedgerEntryType,
     LedgerStatus,
 )
-from app.models.finance import Donation, LedgerEntry
+from app.models.finance import Donation, FundTransfer, LedgerEntry
 from app.models.user import User
 from app.services.audit import record_audit_log
 
@@ -313,6 +313,61 @@ async def _get_effective_status_for_target(db: AsyncSession, entry: LedgerEntry)
     return LedgerStatus.VALIDEE if tr.entry_type == LedgerEntryType.VALIDATION else LedgerStatus.REJETEE
 
 
+async def get_effective_status(db: AsyncSession, entry: LedgerEntry) -> LedgerStatus:
+    """État effectif d'une écriture d'opération (initial, puis contresignée ou rejetée)."""
+    return await _get_effective_status_for_target(db, entry)
+
+
+async def transfer_operations(db: AsyncSession, transfer_id: str) -> list[LedgerEntry]:
+    """
+    Écritures d'opération d'un transfert, dans l'ordre du registre : une paire [sortie, entrée]
+    pour le transfert lui-même, puis une paire par demande de remboursement.
+    """
+    res = await db.execute(
+        select(LedgerEntry)
+        .where(
+            LedgerEntry.transfer_id == transfer_id,
+            LedgerEntry.entry_type == LedgerEntryType.OPERATION,
+        )
+        .order_by(LedgerEntry.entry_number.asc())
+    )
+    return list(res.scalars().all())
+
+
+async def _transfer_partner(db: AsyncSession, entry: LedgerEntry) -> tuple[LedgerEntry | None, int]:
+    """
+    Autre écriture de la même étape d'un transfert, et numéro de l'étape
+    (0 = le transfert, 1 et plus = une demande de remboursement).
+
+    Les deux écritures d'une étape se contresignent ou se rejettent ENSEMBLE : sinon une sortie
+    pourrait être validée sans l'entrée correspondante, et l'argent disparaîtrait des soldes.
+    """
+    if not entry.transfer_id or entry.entry_type != LedgerEntryType.OPERATION:
+        return None, 0
+    ops = await transfer_operations(db, entry.transfer_id)
+    index = next((i for i, op in enumerate(ops) if op.id == entry.id), None)
+    partner_index = None if index is None else (index + 1 if index % 2 == 0 else index - 1)
+    if partner_index is None or partner_index >= len(ops):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Écriture de transfert incomplète : elle ne peut pas être traitée seule.",
+        )
+    return ops[partner_index], index // 2
+
+
+async def _check_partner_can_be_decided(db: AsyncSession, partner: LedgerEntry, actor: User) -> None:
+    if await _get_effective_status_for_target(db, partner) != LedgerStatus.A_CONTRESIGNER:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="L'autre écriture de ce transfert n'est plus en attente de contresignature.",
+        )
+    if partner.created_by_id and partner.created_by_id == actor.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Vous ne pouvez pas contresigner votre propre écriture.",
+        )
+
+
 async def validate_ledger_entry(
     db: AsyncSession,
     *,
@@ -334,21 +389,37 @@ async def validate_ledger_entry(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Vous ne pouvez pas contresigner votre propre écriture.",
             )
+        partner, transfer_step = await _transfer_partner(db, entry)
+        if partner is not None:
+            await _check_partner_can_be_decided(db, partner, actor)
 
-        tr = await _append_ledger_row(
-            db,
-            entry_type=LedgerEntryType.VALIDATION,
-            entry_date=datetime.now(UTC).date(),
-            label=f"Contresignature écriture #{entry.entry_number}",
-            account=entry.account,
-            direction=entry.direction,
-            amount=Decimal("0.00"),
-            currency=entry.currency,
-            initial_status=LedgerStatus.VALIDEE,
-            project_id=entry.project_id,
-            target_entry_id=entry.id,
-            actor=actor,
-        )
+        targets = [entry] if partner is None else sorted([entry, partner], key=lambda e: e.entry_number)
+        validation_rows = []
+        for target in targets:
+            validation_rows.append(
+                await _append_ledger_row(
+                    db,
+                    entry_type=LedgerEntryType.VALIDATION,
+                    entry_date=datetime.now(UTC).date(),
+                    label=f"Contresignature écriture #{target.entry_number}",
+                    account=target.account,
+                    direction=target.direction,
+                    amount=Decimal("0.00"),
+                    currency=target.currency,
+                    initial_status=LedgerStatus.VALIDEE,
+                    project_id=target.project_id,
+                    target_entry_id=target.id,
+                    actor=actor,
+                )
+            )
+        tr = validation_rows[targets.index(entry)]
+
+        # Remboursement contresigné : le transfert est alors réellement remboursé.
+        if partner is not None and transfer_step >= 1:
+            transfer = await db.get(FundTransfer, entry.transfer_id)
+            if transfer is not None:
+                transfer.is_repaid = True
+                transfer.repaid_at = datetime.now(UTC)
 
         # Si l'écriture est liée à un don (reçu soumis ou don manuel), le marquer PAYÉ
         if entry.donation_id:
@@ -365,7 +436,11 @@ async def validate_ledger_entry(
             resource_id=entry.id,
             actor=actor,
             ip_address=ip_address,
-            details={"entry_number": entry.entry_number, "validation_entry_number": tr.entry_number},
+            details={
+                "entry_number": entry.entry_number,
+                "validation_entry_number": tr.entry_number,
+                **({"transfer_partner_entry_number": partner.entry_number} if partner is not None else {}),
+            },
         )
         await db.commit()
     return {
@@ -398,22 +473,31 @@ async def reject_ledger_entry(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Vous ne pouvez pas statuer sur votre propre écriture.",
             )
+        partner, _ = await _transfer_partner(db, entry)
+        if partner is not None:
+            await _check_partner_can_be_decided(db, partner, actor)
 
-        tr = await _append_ledger_row(
-            db,
-            entry_type=LedgerEntryType.REJET,
-            entry_date=datetime.now(UTC).date(),
-            label=f"Rejet écriture #{entry.entry_number}",
-            account=entry.account,
-            direction=entry.direction,
-            amount=Decimal("0.00"),
-            currency=entry.currency,
-            initial_status=LedgerStatus.REJETEE,
-            project_id=entry.project_id,
-            target_entry_id=entry.id,
-            rejection_reason=reason,
-            actor=actor,
-        )
+        targets = [entry] if partner is None else sorted([entry, partner], key=lambda e: e.entry_number)
+        rejection_rows = []
+        for target in targets:
+            rejection_rows.append(
+                await _append_ledger_row(
+                    db,
+                    entry_type=LedgerEntryType.REJET,
+                    entry_date=datetime.now(UTC).date(),
+                    label=f"Rejet écriture #{target.entry_number}",
+                    account=target.account,
+                    direction=target.direction,
+                    amount=Decimal("0.00"),
+                    currency=target.currency,
+                    initial_status=LedgerStatus.REJETEE,
+                    project_id=target.project_id,
+                    target_entry_id=target.id,
+                    rejection_reason=reason,
+                    actor=actor,
+                )
+            )
+        tr = rejection_rows[targets.index(entry)]
 
         if entry.donation_id:
             don_res = await db.execute(select(Donation).where(Donation.id == entry.donation_id))
@@ -432,6 +516,7 @@ async def reject_ledger_entry(
                 "entry_number": entry.entry_number,
                 "rejection_entry_number": tr.entry_number,
                 "reason": reason,
+                **({"transfer_partner_entry_number": partner.entry_number} if partner is not None else {}),
             },
         )
         await db.commit()

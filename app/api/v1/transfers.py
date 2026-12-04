@@ -13,7 +13,12 @@ from app.models.finance import FundTransfer
 from app.models.user import User
 from app.schemas.finance import TransferCreate, TransferOut
 from app.services.audit import record_audit_log
-from app.services.ledger_service import create_ledger_entry, ledger_write_lock
+from app.services.ledger_service import (
+    create_ledger_entry,
+    get_effective_status,
+    ledger_write_lock,
+    transfer_operations,
+)
 
 router = APIRouter(prefix="/transfers", tags=["Transferts entre rubriques"])
 
@@ -106,7 +111,33 @@ async def create_transfer(
     return TransferOut.model_validate(transfer)
 
 
-@router.post("/{transfer_id}/repay", response_model=TransferOut, summary="Marquer un transfert comme remboursé")
+async def _check_repayment_allowed(db: AsyncSession, transfer: FundTransfer) -> None:
+    """
+    Un remboursement n'est possible que si le transfert a réellement eu lieu (ses deux écritures
+    sont contresignées) et si aucun remboursement n'attend déjà une contresignature.
+    Un remboursement rejeté peut être redemandé.
+    """
+    ops = await transfer_operations(db, transfer.id)
+    statuses = [await get_effective_status(db, op) for op in ops]
+    original = statuses[:2]
+    if len(original) < 2 or any(s != LedgerStatus.VALIDEE for s in original):
+        if LedgerStatus.REJETEE in original:
+            detail = "Ce transfert a été rejeté : il n'y a rien à rembourser."
+        else:
+            detail = "Le transfert doit d'abord être contresigné par une deuxième personne."
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+    if any(s in (LedgerStatus.A_CONTRESIGNER, LedgerStatus.VALIDEE) for s in statuses[2:]):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Un remboursement de ce transfert est déjà en attente de contresignature ou validé.",
+        )
+
+
+@router.post(
+    "/{transfer_id}/repay",
+    response_model=TransferOut,
+    summary="Demander le remboursement d'un transfert (effectif après contresignature)",
+)
 async def mark_transfer_repaid(
     transfer_id: str,
     request: Request,
@@ -121,10 +152,12 @@ async def mark_transfer_repaid(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ce transfert est déjà remboursé.")
 
     now = datetime.now(UTC)
-    transfer.is_repaid = True
-    transfer.repaid_at = now
     ip = client_ip(request)
     async with ledger_write_lock(db):
+        # Vérification sous verrou : deux demandes simultanées ne peuvent pas passer toutes les deux.
+        await _check_repayment_allowed(db, transfer)
+        # is_repaid passe à True seulement quand le remboursement est contresigné
+        # (voir validate_ledger_entry), pas au moment de la demande.
         await create_ledger_entry(
             db,
             entry_date=now.date(),
@@ -161,6 +194,7 @@ async def mark_transfer_repaid(
             resource_id=transfer.id,
             actor=current_user,
             ip_address=ip,
+            details={"pending_countersignature": True},
         )
         await db.commit()
     await db.refresh(transfer)
