@@ -15,12 +15,13 @@ from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CONTENT_EDITOR_ROLES, get_optional_user, require_roles
+from app.api.deps import CONTENT_EDITOR_ROLES, TREASURY_ROLES, get_optional_user, require_roles
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.rate_limit import client_ip
 from app.core.storage import LocalStorageManager
 from app.models.enums import MediaCategory
+from app.models.finance import Donation, LedgerEntry
 from app.models.media import MediaAsset
 from app.models.user import User
 from app.schemas.common import MessageResponse, PaginatedResponse
@@ -53,6 +54,30 @@ def _to_media_out(asset: MediaAsset) -> MediaAssetOut:
         created_at=asset.created_at,
         updated_at=asset.updated_at,
     )
+
+
+PROTECTED_CATEGORIES = (MediaCategory.JUSTIFICATIF, MediaCategory.DOCUMENT)
+
+
+def _require_treasury_for_protected(asset: MediaAsset, user: User) -> None:
+    """Justificatifs et documents : seuls le trésorier et l'administrateur peuvent les modifier."""
+    if asset.category in PROTECTED_CATEGORIES and user.role not in TREASURY_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Seul le trésorier ou un administrateur peut modifier un justificatif.",
+        )
+
+
+async def _is_donor_receipt(db: AsyncSession, asset_id: str) -> bool:
+    res = await db.execute(select(Donation.id).where(Donation.receipt_media_id == asset_id).limit(1))
+    return res.scalar_one_or_none() is not None
+
+
+async def _is_linked_to_ledger(db: AsyncSession, asset_id: str) -> bool:
+    res = await db.execute(
+        select(LedgerEntry.id).where(LedgerEntry.justificatif_media_id == asset_id).limit(1)
+    )
+    return res.scalar_one_or_none() is not None
 
 
 def _parse_json_dict(raw: str | None, field_name: str) -> dict[str, str]:
@@ -241,6 +266,12 @@ async def update_media_metadata(
     asset = res.scalar_one_or_none()
     if asset is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Média introuvable.")
+    _require_treasury_for_protected(asset, current_user)
+    if payload.is_public is True and await _is_donor_receipt(db, asset.id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Le reçu d'un donateur contient des données personnelles : il ne peut pas être rendu public.",
+        )
 
     if payload.slug is not None:
         cleaned = payload.slug.strip().lower() or None
@@ -280,6 +311,14 @@ async def delete_media(
     asset = res.scalar_one_or_none()
     if asset is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Média introuvable.")
+    _require_treasury_for_protected(asset, current_user)
+    if await _is_linked_to_ledger(db, asset.id) or await _is_donor_receipt(db, asset.id):
+        # L'empreinte des écritures inclut l'identifiant du justificatif : le supprimer
+        # ferait apparaître le registre comme altéré. Il doit être conservé.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Ce fichier est relié au registre ou à un don : il ne peut pas être supprimé.",
+        )
 
     storage_path = asset.storage_path
     await db.delete(asset)
