@@ -20,6 +20,10 @@ from app.core.security import (
 from app.models.user import User, UserSession
 from app.services.audit import record_audit_log
 
+# Empreinte factice : quand l'e-mail est inconnu, on vérifie quand même un mot de passe
+# pour que la réponse prenne le même temps. Sinon, la durée révèle si un compte existe.
+_DUMMY_PASSWORD_HASH = hash_password(generate_opaque_token(24))
+
 
 async def authenticate_user(
     db: AsyncSession,
@@ -48,6 +52,7 @@ async def authenticate_user(
     )
 
     if user is None:
+        verify_password(password, _DUMMY_PASSWORD_HASH)
         await record_audit_log(
             db,
             action="auth.login_failed",
@@ -61,6 +66,7 @@ async def authenticate_user(
         raise invalid_exc
 
     if not user.is_active:
+        verify_password(password, _DUMMY_PASSWORD_HASH)
         await record_audit_log(
             db,
             action="auth.login_failed",

@@ -1,4 +1,5 @@
 import hashlib
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -38,9 +39,30 @@ def needs_rehash(password_hash: str) -> bool:
     return _password_hasher.check_needs_rehash(password_hash)
 
 
+# Mots à la base des mots de passe les plus courants des listes de fuites
+# (NIST SP 800-63B, 3.1.1.2 : refuser les mots de passe connus des attaquants).
+# On refuse un mot de passe dont les seules lettres forment l'un de ces mots :
+# « Password1234 » ou « Azerty2026! » sont refusés, « StrongPassword2026! » est accepté.
+# Liste locale volontairement courte : aucune donnée n'est envoyée à un service extérieur.
+COMMON_PASSWORD_WORDS = frozenset({
+    "password", "passwd", "passw", "motdepasse", "azerty", "azertyuiop", "qwerty", "qwertyuiop",
+    "admin", "administrator", "administrateur", "welcome", "bienvenue", "soleil", "football",
+    "iloveyou", "jetaime", "letmein", "monkey", "dragon", "sunshine", "princess", "abc", "abcdef",
+    "batack", "covideba", "connectbatack", "tresorier", "membre",
+})
+
+
 def validate_password_strength(password: str, min_length: int = 12) -> list[str]:
     """Vérifie la robustesse minimale d'un mot de passe."""
     errors: list[str] = []
+    letters_only = re.sub(r"[^a-z]", "", password.lower())
+    if not letters_only or letters_only in COMMON_PASSWORD_WORDS:
+        errors.append(
+            "Ce mot de passe est une variante d'un mot de passe très courant "
+            "(ex. « Password1234 », « Azerty2026! ») : choisissez-en un autre."
+        )
+    if len(set(password)) < 5:
+        errors.append("Le mot de passe répète trop les mêmes caractères.")
     if len(password) < min_length:
         errors.append(f"Le mot de passe doit contenir au moins {min_length} caractères.")
     if not any(c.islower() for c in password):
