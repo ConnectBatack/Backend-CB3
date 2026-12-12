@@ -1,8 +1,9 @@
+import re
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.models.enums import (
     Currency,
@@ -38,20 +39,33 @@ class OrganizationSettingsOut(PaymentAccountInfoOut):
     updated_at: datetime | None = None
 
 
-class OrganizationSettingsUpdate(BaseModel):
-    """Mise à jour des coordonnées publiques et des numéros de compte par l'administrateur."""
+_RE_ORG_EMAIL = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
-    covideba_email: EmailStr | None = None
-    covideba_phone: str | None = Field(default=None, min_length=4, max_length=64)
-    bank_holder: str | None = Field(default=None, min_length=2, max_length=160)
-    bank_name: str | None = Field(default=None, min_length=2, max_length=160)
-    bank_account: str | None = Field(default=None, min_length=4, max_length=120)
-    mobile_money_mtn: str | None = Field(default=None, min_length=4, max_length=64)
+
+class OrganizationSettingsUpdate(BaseModel):
+    """Mise à jour des coordonnées publiques et des numéros de compte (tous les champs facultatifs)."""
+
+    covideba_email: str | None = Field(default=None, max_length=254)
+    covideba_phone: str | None = Field(default=None, max_length=64)
+    bank_holder: str | None = Field(default=None, max_length=160)
+    bank_name: str | None = Field(default=None, max_length=160)
+    bank_account: str | None = Field(default=None, max_length=120)
+    mobile_money_mtn: str | None = Field(default=None, max_length=64)
     mobile_money_mtn_name: str | None = Field(default=None, max_length=160)
-    mobile_money_orange: str | None = Field(default=None, min_length=4, max_length=64)
+    mobile_money_orange: str | None = Field(default=None, max_length=64)
     mobile_money_orange_name: str | None = Field(default=None, max_length=160)
     postal_address: str | None = Field(default=None, max_length=255)
     other_info: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("covideba_email")
+    @classmethod
+    def validate_optional_email(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip().lower()
+        if cleaned and not _RE_ORG_EMAIL.match(cleaned):
+            raise ValueError("Adresse e-mail invalide.")
+        return cleaned
 
 
 class DonationReceiptSubmitResponse(BaseModel):
