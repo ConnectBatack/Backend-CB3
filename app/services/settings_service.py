@@ -18,7 +18,9 @@ def _empty_settings() -> dict[str, str | None]:
         "bank_name": "",
         "bank_account": "",
         "mobile_money_mtn": "",
+        "mobile_money_mtn_name": "",
         "mobile_money_orange": "",
+        "mobile_money_orange_name": "",
         "postal_address": None,
         "other_info": None,
     }
@@ -43,7 +45,9 @@ async def get_effective_organization_settings(db: AsyncSession) -> OrganizationS
         bank_name=row.bank_name,
         bank_account=row.bank_account,
         mobile_money_mtn=row.mobile_money_mtn,
+        mobile_money_mtn_name=row.mobile_money_mtn_name,
         mobile_money_orange=row.mobile_money_orange,
+        mobile_money_orange_name=row.mobile_money_orange_name,
         postal_address=row.postal_address,
         other_info=row.other_info,
         parity_fcfa_per_eur=PARITE_FCFA,
@@ -71,7 +75,9 @@ async def update_organization_settings(
             bank_name="",
             bank_account="",
             mobile_money_mtn="",
+            mobile_money_mtn_name="",
             mobile_money_orange="",
+            mobile_money_orange_name="",
         )
         db.add(row)
 

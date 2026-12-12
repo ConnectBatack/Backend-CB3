@@ -7,7 +7,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import ALL_STAFF_ROLES, REGISTRY_ENTRY_ROLES, require_roles
+from app.api.deps import ALL_STAFF_ROLES, REGISTRY_ENTRY_ROLES, TREASURY_ROLES, require_roles
 from app.core.database import get_db
 from app.core.rate_limit import client_ip
 from app.models.content import Project
@@ -174,7 +174,7 @@ async def create_entry(
 async def validate_entry_endpoint(
     entry_id: str,
     request: Request,
-    current_user: User = Depends(require_roles(*REGISTRY_ENTRY_ROLES)),
+    current_user: User = Depends(require_roles(*TREASURY_ROLES)),
     db: AsyncSession = Depends(get_db),
 ) -> LedgerEntryOut:
     res = await db.execute(select(LedgerEntry).where(LedgerEntry.id == entry_id))
@@ -190,7 +190,7 @@ async def reject_entry_endpoint(
     entry_id: str,
     payload: LedgerEntryRejectRequest,
     request: Request,
-    current_user: User = Depends(require_roles(*REGISTRY_ENTRY_ROLES)),
+    current_user: User = Depends(require_roles(*TREASURY_ROLES)),
     db: AsyncSession = Depends(get_db),
 ) -> LedgerEntryOut:
     res = await db.execute(select(LedgerEntry).where(LedgerEntry.id == entry_id))

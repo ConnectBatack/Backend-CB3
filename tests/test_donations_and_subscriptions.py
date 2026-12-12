@@ -10,6 +10,7 @@ from tests.conftest import login_as
 @pytest.mark.asyncio
 async def test_payment_accounts_and_receipt_submission_flow(client: AsyncClient, staff_users):
     admin_h = await login_as(client, "admin@batack.org", "AdminPass2026!")
+    admin_h = await login_as(client, "admin@batack.org", "AdminPass2026!")
     membre_h = await login_as(client, "membre@batack.org", "MembrePass2026!")
     tres_h = await login_as(client, "tresorier@batack.org", "TresorierPass2026!")
 
@@ -94,6 +95,7 @@ async def test_payment_accounts_and_receipt_submission_flow(client: AsyncClient,
 
 @pytest.mark.asyncio
 async def test_manual_donation_without_email_anonymized_and_validated_before_public(client: AsyncClient, staff_users):
+    admin_h = await login_as(client, "admin@batack.org", "AdminPass2026!")
     membre_h = await login_as(client, "membre@batack.org", "MembrePass2026!")
     tres_h = await login_as(client, "tresorier@batack.org", "TresorierPass2026!")
 
@@ -129,7 +131,11 @@ async def test_manual_donation_without_email_anonymized_and_validated_before_pub
     entry_id = entries[0]["id"]
     assert "Kamga" not in entries[0]["label"]
 
-    val = await client.post(f"/api/v1/registry/entries/{entry_id}/validate", headers=membre_h)
+    # Le gestionnaire (membre) ne peut pas confirmer un don : réservé au trésorier / super admin
+    val_forbid = await client.post(f"/api/v1/registry/entries/{entry_id}/validate", headers=membre_h)
+    assert val_forbid.status_code == 403
+
+    val = await client.post(f"/api/v1/registry/entries/{entry_id}/validate", headers=admin_h)
     assert val.status_code == 200
 
     proj_after = await client.get("/api/v1/projects/ecole")
@@ -156,7 +162,7 @@ async def test_manual_donation_without_email_anonymized_and_validated_before_pub
     entries2 = (await client.get("/api/v1/registry/entries", headers=tres_h)).json()["items"]
     rej = await client.post(
         f"/api/v1/registry/entries/{entries2[0]['id']}/reject",
-        headers=membre_h,
+        headers=admin_h,
         json={"reason": "Montant non remis"},
     )
     assert rej.status_code == 200

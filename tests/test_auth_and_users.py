@@ -250,17 +250,26 @@ async def test_update_own_profile_and_admin_user_fields(client: AsyncClient, sta
 async def test_organization_settings_rbac_and_public_propagation(client: AsyncClient, staff_users):
     admin_h = await login_as(client, "admin@batack.org", "AdminPass2026!")
     membre_h = await login_as(client, "membre@batack.org", "MembrePass2026!")
+    tres_h = await login_as(client, "tresorier@batack.org", "TresorierPass2026!")
 
-    # Un membre peut lire les paramètres de l'organisation, mais seul l'admin peut modifier
-    r_get = await client.get("/api/v1/settings/organization", headers=membre_h)
+    # Le trésorier peut lire les paramètres mais ne peut pas modifier le contenu/infos du site
+    r_get = await client.get("/api/v1/settings/organization", headers=tres_h)
     assert r_get.status_code == 200
 
     r_forbid = await client.put(
         "/api/v1/settings/organization",
-        headers=membre_h,
+        headers=tres_h,
         json={"covideba_phone": "+237 6 00 00 00 00"},
     )
     assert r_forbid.status_code == 403
+
+    # Le gestionnaire (membre) peut mettre à jour les informations du site
+    r_gest = await client.put(
+        "/api/v1/settings/organization",
+        headers=membre_h,
+        json={"other_info": "Mise à jour par le gestionnaire."},
+    )
+    assert r_gest.status_code == 200
 
     r_ok = await client.put(
         "/api/v1/settings/organization",
@@ -272,7 +281,9 @@ async def test_organization_settings_rbac_and_public_propagation(client: AsyncCl
             "bank_name": "Afriland First Bank",
             "bank_account": "CM21 10005 00001 99999999999 42",
             "mobile_money_mtn": "+237 6 70 11 22 33",
+            "mobile_money_mtn_name": "COVIDEBA Batack MTN",
             "mobile_money_orange": "+237 6 90 44 55 66",
+            "mobile_money_orange_name": "COVIDEBA Batack Orange",
             "postal_address": "BP 124 Batack, Cameroun",
             "other_info": "Permanence téléphonique lun-ven 9h-17h.",
         },
@@ -281,6 +292,8 @@ async def test_organization_settings_rbac_and_public_propagation(client: AsyncCl
     updated = r_ok.json()
     assert updated["covideba_email"] == "nouveau-contact@covideba.org"
     assert updated["bank_account"] == "CM21 10005 00001 99999999999 42"
+    assert updated["mobile_money_mtn_name"] == "COVIDEBA Batack MTN"
+    assert updated["mobile_money_orange_name"] == "COVIDEBA Batack Orange"
     assert updated["postal_address"] == "BP 124 Batack, Cameroun"
 
     # Propagation immédiate sur /donations/accounts et /public/home
@@ -288,6 +301,8 @@ async def test_organization_settings_rbac_and_public_propagation(client: AsyncCl
     assert acc["covideba_email"] == "nouveau-contact@covideba.org"
     assert acc["covideba_phone"] == "+237 6 91 23 45 67"
     assert acc["mobile_money_mtn"] == "+237 6 70 11 22 33"
+    assert acc["mobile_money_mtn_name"] == "COVIDEBA Batack MTN"
+    assert acc["mobile_money_orange_name"] == "COVIDEBA Batack Orange"
     assert acc["postal_address"] == "BP 124 Batack, Cameroun"
 
     home = (await client.get("/api/v1/public/home")).json()

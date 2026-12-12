@@ -24,7 +24,9 @@ class PaymentAccountInfoOut(BaseModel):
     bank_name: str
     bank_account: str
     mobile_money_mtn: str
+    mobile_money_mtn_name: str = ""
     mobile_money_orange: str
+    mobile_money_orange_name: str = ""
     postal_address: str | None = None
     other_info: str | None = None
     parity_fcfa_per_eur: Decimal
@@ -45,7 +47,9 @@ class OrganizationSettingsUpdate(BaseModel):
     bank_name: str | None = Field(default=None, min_length=2, max_length=160)
     bank_account: str | None = Field(default=None, min_length=4, max_length=120)
     mobile_money_mtn: str | None = Field(default=None, min_length=4, max_length=64)
+    mobile_money_mtn_name: str | None = Field(default=None, max_length=160)
     mobile_money_orange: str | None = Field(default=None, min_length=4, max_length=64)
+    mobile_money_orange_name: str | None = Field(default=None, max_length=160)
     postal_address: str | None = Field(default=None, max_length=255)
     other_info: str | None = Field(default=None, max_length=1000)
 

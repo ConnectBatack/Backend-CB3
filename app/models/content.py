@@ -134,7 +134,9 @@ class OrganizationSettings(Base):
     bank_name: Mapped[str] = mapped_column(String(160), nullable=False)
     bank_account: Mapped[str] = mapped_column(String(120), nullable=False)
     mobile_money_mtn: Mapped[str] = mapped_column(String(64), nullable=False)
+    mobile_money_mtn_name: Mapped[str] = mapped_column(String(160), nullable=False, default="")
     mobile_money_orange: Mapped[str] = mapped_column(String(64), nullable=False)
+    mobile_money_orange_name: Mapped[str] = mapped_column(String(160), nullable=False, default="")
     postal_address: Mapped[str | None] = mapped_column(String(255), nullable=True)
     other_info: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     updated_by_id: Mapped[str | None] = mapped_column(

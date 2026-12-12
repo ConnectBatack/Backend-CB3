@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import ALL_STAFF_ROLES, require_admin, require_roles
+from app.api.deps import ALL_STAFF_ROLES, CONTENT_EDITOR_ROLES, require_roles
 from app.core.database import get_db
 from app.core.rate_limit import client_ip
 from app.models.user import User
@@ -29,18 +29,18 @@ async def read_organization_settings(
 @router.put(
     "/organization",
     response_model=OrganizationSettingsOut,
-    summary="Modifier les coordonnées et numéros de compte du COVIDEBA (admin)",
+    summary="Modifier les coordonnées et numéros de compte du COVIDEBA (super admin / gestionnaire)",
 )
 async def write_organization_settings(
     payload: OrganizationSettingsUpdate,
     request: Request,
-    admin: User = Depends(require_admin),
+    editor: User = Depends(require_roles(*CONTENT_EDITOR_ROLES)),
     db: AsyncSession = Depends(get_db),
 ) -> OrganizationSettingsOut:
     return await update_organization_settings(
         db,
         payload=payload,
-        actor=admin,
+        actor=editor,
         ip_address=client_ip(request),
     )
 
