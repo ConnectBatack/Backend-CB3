@@ -14,9 +14,11 @@ from app.core.security import (
     verify_password,
     verify_totp_code,
 )
+from app.models.enums import UserRole
 from app.models.user import User
 from app.schemas.auth import (
     ChangePasswordRequest,
+    DonorRegisterRequest,
     LoginRequest,
     MeUpdateRequest,
     RefreshRequest,
@@ -32,6 +34,81 @@ from app.services.audit import record_audit_log
 from app.services.auth_service import authenticate_user, refresh_user_tokens, revoke_session
 
 router = APIRouter(prefix="/auth", tags=["Authentification"])
+
+
+@router.post(
+    "/register-donor",
+    response_model=TokenResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Créer un compte donateur (suivi des dons et transparence)",
+)
+async def register_donor(
+    payload: DonorRegisterRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> TokenResponse:
+    settings = get_settings()
+    ip = client_ip(request)
+    await rate_limiter.check(f"register_donor:ip:{ip}", max_requests=8, window_seconds=900)
+
+    try:
+        validate_password_strength(payload.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    norm_email = payload.email.strip().lower()
+    existing = (await db.execute(select(User).where(User.email == norm_email))).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Un compte existe déjà avec cette adresse e-mail. Connectez-vous pour accéder à votre espace.",
+        )
+
+    user = User(
+        email=norm_email,
+        full_name=payload.full_name.strip(),
+        phone=(payload.phone or "").strip() or None,
+        role=UserRole.ENCADRANT,
+        password_hash=hash_password(payload.password),
+        is_active=True,
+        must_change_password=False,
+    )
+    db.add(user)
+    await db.flush()
+    await record_audit_log(
+        db,
+        action="auth.donor_registered",
+        resource_type="user",
+        resource_id=user.id,
+        actor=user,
+        ip_address=ip,
+        details={"role": UserRole.ENCADRANT.value},
+    )
+    await db.commit()
+
+    user, access_token, refresh_token, raw_session_token = await authenticate_user(
+        db,
+        email=norm_email,
+        password=payload.password,
+        ip_address=ip,
+        user_agent=request.headers.get("user-agent"),
+    )
+    response.set_cookie(
+        key=settings.SESSION_COOKIE_NAME,
+        value=raw_session_token,
+        httponly=True,
+        secure=settings.SESSION_COOKIE_SECURE,
+        samesite=settings.SESSION_COOKIE_SAMESITE,
+        max_age=settings.SESSION_IDLE_HOURS * 3600,
+        path="/",
+    )
+    return TokenResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        user=UserOut.model_validate(user),
+    )
 
 
 @router.post("/login", response_model=TokenResponse, summary="Connexion espace COVIDEBA")

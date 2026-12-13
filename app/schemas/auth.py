@@ -13,6 +13,13 @@ class LoginRequest(BaseModel):
     remember_device: bool = False
 
 
+class DonorRegisterRequest(BaseModel):
+    full_name: str = Field(min_length=2, max_length=120)
+    email: EmailStr
+    phone: str | None = Field(default=None, max_length=32)
+    password: str = Field(min_length=12, max_length=200)
+
+
 class RefreshRequest(BaseModel):
     refresh_token: str = Field(min_length=16)
 
