@@ -80,3 +80,29 @@ async def send_subscription_confirmation_email(
     )
     await email_service.send_email(to=to, subject=subject, body=body)
 
+
+async def send_donation_confirmed_email(
+    *,
+    to: str,
+    donor_name: str,
+    amount_fcfa: int,
+    receipt_reference: str | None,
+) -> None:
+    settings = get_settings()
+    site_url = settings.PUBLIC_SITE_URL.rstrip("/")
+    ref_txt = f" (référence : {receipt_reference})" if receipt_reference else ""
+    subject = "Votre don pour Batack a été confirmé — Merci !"
+    body = (
+        f"Bonjour {donor_name or 'cher donateur'},\n\n"
+        f"Le trésorier du COVIDEBA vient de vérifier et confirmer votre don de {amount_fcfa:,} FCFA{ref_txt}.\n"
+        f"Il est désormais pris en compte dans les projets du village de Batack.\n\n"
+        f"Vous pouvez suivre l'avancement des projets et l'utilisation transparente des fonds sur :\n"
+        f"{site_url}/fr/transparence\n\n"
+        f"Merci chaleureusement pour votre soutien au village de Batack.\n"
+        f"— Le comité COVIDEBA\n"
+    ).replace(",", " ")
+    try:
+        await email_service.send_email(to=to, subject=subject, body=body)
+    except Exception as exc:
+        logger.warning("Envoi e-mail de confirmation de don échoué pour %s : %s", to, exc)
+

@@ -15,12 +15,17 @@ from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CONTENT_EDITOR_ROLES, get_optional_user, require_roles
+from app.api.deps import (
+    CONTENT_EDITOR_ROLES,
+    REGISTRY_ENTRY_ROLES,
+    get_optional_user,
+    require_roles,
+)
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.rate_limit import client_ip
 from app.core.storage import LocalStorageManager
-from app.models.enums import MediaCategory
+from app.models.enums import MediaCategory, UserRole
 from app.models.media import MediaAsset
 from app.models.user import User
 from app.schemas.common import MessageResponse, PaginatedResponse
@@ -82,9 +87,17 @@ async def upload_media(
     alt_texts: str | None = Form(default=None),
     captions: str | None = Form(default=None),
     is_public: bool | None = Form(default=None),
-    current_user: User = Depends(require_roles(*CONTENT_EDITOR_ROLES)),
+    current_user: User = Depends(require_roles(*REGISTRY_ENTRY_ROLES)),
     db: AsyncSession = Depends(get_db),
 ) -> MediaAssetOut:
+    if current_user.role == UserRole.TRESORIER and category not in (
+        MediaCategory.JUSTIFICATIF,
+        MediaCategory.DOCUMENT,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Le trésorier ne peut téléverser que des justificatifs ou documents financiers.",
+        )
     cleaned_slug = slug.strip().lower() if slug and slug.strip() else None
     if cleaned_slug:
         existing = await db.execute(select(MediaAsset).where(MediaAsset.slug == cleaned_slug))

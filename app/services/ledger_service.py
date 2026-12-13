@@ -21,6 +21,7 @@ from app.models.enums import (
 from app.models.finance import Donation, LedgerEntry
 from app.models.user import User
 from app.services.audit import record_audit_log
+from app.services.email_service import send_donation_confirmed_email
 
 GENESIS_HASH = "0" * 64
 _LEDGER_PROCESS_LOCK = asyncio.Lock()
@@ -351,12 +352,14 @@ async def validate_ledger_entry(
         )
 
         # Si l'écriture est liée à un don (reçu soumis ou don manuel), le marquer PAYÉ
+        confirmed_donation: Donation | None = None
         if entry.donation_id:
             don_res = await db.execute(select(Donation).where(Donation.id == entry.donation_id))
             donation = don_res.scalar_one_or_none()
             if donation is not None:
                 donation.status = DonationStatus.PAID
                 donation.paid_at = datetime.now(UTC)
+                confirmed_donation = donation
 
         await record_audit_log(
             db,
@@ -368,6 +371,15 @@ async def validate_ledger_entry(
             details={"entry_number": entry.entry_number, "validation_entry_number": tr.entry_number},
         )
         await db.commit()
+
+    if confirmed_donation is not None and confirmed_donation.donor_email:
+        donor_name = f"{confirmed_donation.donor_first_name} {confirmed_donation.donor_last_name}".strip()
+        await send_donation_confirmed_email(
+            to=confirmed_donation.donor_email,
+            donor_name=donor_name,
+            amount_fcfa=entry.amount_fcfa_equiv,
+            receipt_reference=confirmed_donation.receipt_reference,
+        )
     return {
         "entry": entry,
         "effective_status": LedgerStatus.VALIDEE,

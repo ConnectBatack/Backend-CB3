@@ -42,6 +42,7 @@ from app.schemas.finance import (
     DonationManualCreate,
     DonationOut,
     DonationReceiptSubmitResponse,
+    DonationTrackOut,
     PaymentAccountInfoOut,
 )
 from app.services.audit import record_audit_log
@@ -363,6 +364,43 @@ async def list_donations(
     res = await db.execute(query.order_by(Donation.created_at.desc()).limit(limit).offset(offset))
     items = [DonationOut.model_validate(d) for d in res.scalars().all()]
     return PaginatedResponse(items=items, total=total, limit=limit, offset=offset)
+
+
+@router.get("/track", response_model=DonationTrackOut, summary="Vérifier le statut d'un don par référence (public, anonymisé)")
+async def track_donation_by_reference(
+    request: Request,
+    ref: str = Query(..., min_length=2, max_length=120),
+    db: AsyncSession = Depends(get_db),
+) -> DonationTrackOut:
+    await rate_limiter.check(f"track_donation:{client_ip(request)}", max_requests=30, window_seconds=300)
+    cleaned = ref.strip()
+    res = await db.execute(
+        select(Donation)
+        .where(func.lower(Donation.receipt_reference) == cleaned.lower())
+        .order_by(Donation.created_at.desc())
+        .limit(1)
+    )
+    don = res.scalar_one_or_none()
+    if don is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Aucun don trouvé avec cette référence.",
+        )
+    project_slug = None
+    if don.project_id:
+        project_slug = (
+            await db.execute(select(Project.slug).where(Project.id == don.project_id))
+        ).scalar_one_or_none()
+    _, amount_fcfa = convert_currency(don.amount_eur, Currency.EUR)
+    return DonationTrackOut(
+        receipt_reference=don.receipt_reference or cleaned,
+        status=don.status,
+        amount_fcfa=amount_fcfa,
+        amount_eur=don.amount_eur,
+        project_slug=project_slug,
+        created_at=don.created_at,
+        paid_at=don.paid_at,
+    )
 
 
 @router.get("/my-donations", response_model=list[DonationOut], summary="Lister mes propres dons (donateur connecté)")

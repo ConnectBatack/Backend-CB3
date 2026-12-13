@@ -8,7 +8,7 @@ from app.api.deps import CONTENT_EDITOR_ROLES, get_optional_user, require_admin,
 from app.core.config import SUPPORTED_LANGUAGES, get_settings
 from app.core.database import get_db
 from app.core.rate_limit import client_ip
-from app.models.content import Project
+from app.models.content import Project, ProjectUpdate
 from app.models.enums import ProjectStatus
 from app.models.media import MediaAsset
 from app.models.user import User
@@ -18,7 +18,11 @@ from app.schemas.content import (
     ProjectOut,
     ProjectTranslateRequest,
     ProjectTranslateResponse,
-    ProjectUpdate,
+    ProjectUpdateCreate,
+    ProjectUpdateOut,
+)
+from app.schemas.content import (
+    ProjectUpdate as ProjectPatchSchema,
 )
 from app.services.audit import record_audit_log
 from app.services.ledger_service import compute_project_ledger_stats
@@ -207,7 +211,7 @@ async def create_project(
 @router.patch("/{slug}", response_model=ProjectOut, summary="Mettre à jour un projet")
 async def update_project(
     slug: str,
-    payload: ProjectUpdate,
+    payload: ProjectPatchSchema,
     request: Request,
     current_user: User = Depends(require_roles(*CONTENT_EDITOR_ROLES)),
     db: AsyncSession = Depends(get_db),
@@ -294,3 +298,112 @@ async def delete_project(
     )
     await db.commit()
     return MessageResponse(message="Projet supprimé.")
+
+
+def _to_project_update_out(u: ProjectUpdate) -> ProjectUpdateOut:
+    settings = get_settings()
+    prefix = settings.API_V1_PREFIX.rstrip("/")
+    photo_url = f"{prefix}/media/files/{u.photo_id}" if u.photo_id else None
+    return ProjectUpdateOut(
+        id=u.id,
+        project_id=u.project_id,
+        title=u.title,
+        body=u.body,
+        photo_id=u.photo_id,
+        photo_url=photo_url,
+        published_at=u.published_at,
+        created_at=u.created_at,
+    )
+
+
+@router.get("/{slug}/updates", response_model=list[ProjectUpdateOut], summary="Nouvelles du terrain d'un projet")
+async def list_project_updates(
+    slug: str,
+    db: AsyncSession = Depends(get_db),
+) -> list[ProjectUpdateOut]:
+    proj = (await db.execute(select(Project).where(Project.slug == slug))).scalar_one_or_none()
+    if proj is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Projet introuvable.")
+    res = await db.execute(
+        select(ProjectUpdate)
+        .where(ProjectUpdate.project_id == proj.id)
+        .order_by(ProjectUpdate.published_at.desc(), ProjectUpdate.created_at.desc())
+        .limit(50)
+    )
+    return [_to_project_update_out(u) for u in res.scalars().all()]
+
+
+@router.post(
+    "/{slug}/updates",
+    response_model=ProjectUpdateOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Publier une nouvelle du terrain (avancement + photo)",
+)
+async def create_project_update(
+    slug: str,
+    payload: ProjectUpdateCreate,
+    request: Request,
+    current_user: User = Depends(require_roles(*CONTENT_EDITOR_ROLES)),
+    db: AsyncSession = Depends(get_db),
+) -> ProjectUpdateOut:
+    proj = (await db.execute(select(Project).where(Project.slug == slug))).scalar_one_or_none()
+    if proj is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Projet introuvable.")
+    if payload.photo_id:
+        media = (await db.execute(select(MediaAsset.id).where(MediaAsset.id == payload.photo_id))).scalar_one_or_none()
+        if media is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Photo introuvable.")
+
+    upd = ProjectUpdate(
+        project_id=proj.id,
+        title=payload.title.strip(),
+        body=payload.body.strip(),
+        photo_id=payload.photo_id,
+        created_by_id=current_user.id,
+    )
+    db.add(upd)
+    await db.flush()
+    await record_audit_log(
+        db,
+        action="projects.update_published",
+        resource_type="project_update",
+        resource_id=upd.id,
+        actor=current_user,
+        ip_address=client_ip(request),
+        details={"project_slug": slug, "title": upd.title},
+    )
+    await db.commit()
+    await db.refresh(upd)
+    return _to_project_update_out(upd)
+
+
+@router.delete("/{slug}/updates/{update_id}", response_model=MessageResponse, summary="Supprimer une nouvelle du terrain")
+async def delete_project_update(
+    slug: str,
+    update_id: str,
+    request: Request,
+    current_user: User = Depends(require_roles(*CONTENT_EDITOR_ROLES)),
+    db: AsyncSession = Depends(get_db),
+) -> MessageResponse:
+    proj = (await db.execute(select(Project).where(Project.slug == slug))).scalar_one_or_none()
+    if proj is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Projet introuvable.")
+    upd = (
+        await db.execute(
+            select(ProjectUpdate).where(ProjectUpdate.id == update_id, ProjectUpdate.project_id == proj.id)
+        )
+    ).scalar_one_or_none()
+    if upd is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Nouvelle introuvable.")
+    await db.delete(upd)
+    await record_audit_log(
+        db,
+        action="projects.update_deleted",
+        resource_type="project_update",
+        resource_id=update_id,
+        actor=current_user,
+        ip_address=client_ip(request),
+        details={"project_slug": slug},
+    )
+    await db.commit()
+    return MessageResponse(message="Nouvelle supprimée.")

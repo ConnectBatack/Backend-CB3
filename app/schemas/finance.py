@@ -79,6 +79,16 @@ class DonationReceiptSubmitResponse(BaseModel):
     message: str
 
 
+class DonationTrackOut(BaseModel):
+    receipt_reference: str
+    status: DonationStatus
+    amount_fcfa: int
+    amount_eur: Decimal
+    project_slug: str | None = None
+    created_at: datetime
+    paid_at: datetime | None = None
+
+
 class DonationManualCreate(BaseModel):
     project_slug: str | None = Field(default=None, max_length=64)
     amount: Decimal = Field(gt=0, le=Decimal("1000000000"))

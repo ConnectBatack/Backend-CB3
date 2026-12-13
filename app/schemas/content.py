@@ -115,6 +115,30 @@ class ProjectOut(BaseModel):
     updated_at: datetime
 
 
+class ProjectUpdateCreate(BaseModel):
+    title: str = Field(min_length=2, max_length=200)
+    body: str = Field(default="", max_length=4000)
+    photo_id: str | None = None
+
+    @field_validator("title", "body")
+    @classmethod
+    def check_plain_text(cls, v: str) -> str:
+        return _assert_plain_text_structure(v)
+
+
+class ProjectUpdateOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    project_id: str
+    title: str
+    body: str
+    photo_id: str | None = None
+    photo_url: str | None = None
+    published_at: datetime
+    created_at: datetime
+
+
 class SiteContentUpsert(BaseModel):
     section: str = Field(min_length=1, max_length=64)
     content: dict[str, Any]
