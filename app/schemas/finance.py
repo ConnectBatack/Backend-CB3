@@ -75,6 +75,7 @@ class DonationReceiptSubmitResponse(BaseModel):
     receipt_media_id: str
     amount_fcfa: int
     amount_eur: Decimal
+    account_created: bool = False
     message: str
 
 

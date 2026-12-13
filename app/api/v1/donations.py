@@ -17,10 +17,11 @@ from fastapi import (
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import ALL_STAFF_ROLES, TREASURY_ROLES, require_roles
+from app.api.deps import ALL_STAFF_ROLES, TREASURY_ROLES, get_current_user, require_roles
 from app.core.config import SUPPORTED_LANGUAGES
 from app.core.database import get_db
 from app.core.rate_limit import client_ip, rate_limiter
+from app.core.security import hash_password, validate_password_strength
 from app.core.storage import LocalStorageManager
 from app.models.content import Project
 from app.models.enums import (
@@ -31,6 +32,7 @@ from app.models.enums import (
     LedgerStatus,
     MediaCategory,
     PaymentMethod,
+    UserRole,
 )
 from app.models.finance import Donation
 from app.models.media import MediaAsset
@@ -70,12 +72,15 @@ async def submit_donation_receipt(
     montant_fcfa: int = Form(...),
     moyen: Literal["virement", "mobile_money", "depot_bancaire"] = Form(...),
     receipt_reference: str = Form(..., min_length=2, max_length=120),
-    nom: str = Form(..., min_length=1, max_length=100),
+    anonyme: bool = Form(default=False),
+    nom: str = Form(default="", max_length=100),
     prenom: str = Form(default="", max_length=100),
     email: str = Form(default="", max_length=254),
     telephone: str = Form(default="", max_length=32),
-    pays: Literal["BE", "autre"] = Form(default="autre"),
+    pays: str = Form(default="", max_length=16),
     attestation: bool = Form(default=False),
+    creer_compte: bool = Form(default=False),
+    mot_de_passe: str = Form(default="", max_length=128),
     conditions: bool = Form(...),
     langue: str = Form(default="fr"),
     projet: str = Form(default="", max_length=64),
@@ -86,6 +91,7 @@ async def submit_donation_receipt(
     Reçoit la confirmation d'un don effectué directement sur le compte bancaire
     ou Mobile Money du COVIDEBA : enregistre le reçu dans storage/justificatifs/
     (privé) et crée une écriture `a_contresigner` en attente de vérification par le trésorier.
+    Supporte les dons anonymes et la création facultative d'un compte donateur de suivi.
     """
     await rate_limiter.check(f"submit_receipt:{client_ip(request)}", max_requests=12, window_seconds=300)
 
@@ -99,20 +105,32 @@ async def submit_donation_receipt(
             detail=f"Le montant doit être compris entre {DON_MONTANT_MIN_FCFA} et {DON_MONTANT_MAX_FCFA} FCFA.",
         )
 
-    cleaned_email = email.strip().lower()
-    cleaned_phone = telephone.strip()
-    if cleaned_email and not _RE_EMAIL.match(cleaned_email):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Adresse e-mail invalide.")
-    if not cleaned_email and not cleaned_phone:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Indiquez une adresse e-mail ou un numéro de téléphone.",
-        )
-    if attestation and pays != "BE":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="L'attestation fiscale est réservée aux donateurs résidant en Belgique.",
-        )
+    cleaned_email = "" if anonyme else email.strip().lower()
+    cleaned_phone = "" if anonyme else telephone.strip()
+    cleaned_nom = "Anonyme" if anonyme else nom.strip()
+    cleaned_prenom = "" if anonyme else prenom.strip()
+    cleaned_pays = "" if anonyme else pays.strip().upper()[:16]
+
+    if not anonyme:
+        if not cleaned_nom:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Indiquez votre nom ou choisissez un don anonyme.")
+        if cleaned_email and not _RE_EMAIL.match(cleaned_email):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Adresse e-mail invalide.")
+        if not cleaned_email and not cleaned_phone:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Indiquez une adresse e-mail ou un numéro de téléphone.",
+            )
+        if creer_compte:
+            if not cleaned_email:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Une adresse e-mail est requise pour créer un compte donateur.",
+                )
+            try:
+                validate_password_strength(mot_de_passe)
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     project: Project | None = None
     if projet.strip():
@@ -142,6 +160,27 @@ async def submit_donation_receipt(
     db.add(asset)
     await db.flush()
 
+    # Création facultative du compte donateur (lecture seule) si demandé par le donateur
+    account_created = False
+    if not anonyme and creer_compte and cleaned_email:
+        existing_user = (
+            await db.execute(select(User).where(User.email == cleaned_email))
+        ).scalar_one_or_none()
+        if existing_user is None:
+            full_name = f"{cleaned_prenom} {cleaned_nom}".strip() or cleaned_nom
+            donor_user = User(
+                email=cleaned_email,
+                full_name=full_name[:120],
+                phone=cleaned_phone or None,
+                role=UserRole.ENCADRANT,
+                password_hash=hash_password(mot_de_passe),
+                is_active=True,
+                must_change_password=False,
+            )
+            db.add(donor_user)
+            await db.flush()
+            account_created = True
+
     eur_equiv, fcfa_int = convert_currency(Decimal(montant_fcfa), Currency.FCFA)
     method = PaymentMethod(moyen)
     ref_clean = receipt_reference.strip()
@@ -154,12 +193,12 @@ async def submit_donation_receipt(
         frequency=DonationFrequency.PONCTUEL,
         payment_method=method,
         status=DonationStatus.PENDING,
-        donor_first_name=prenom.strip(),
-        donor_last_name=nom.strip(),
+        donor_first_name=cleaned_prenom,
+        donor_last_name=cleaned_nom,
         donor_email=cleaned_email or None,
         donor_phone=cleaned_phone or None,
-        donor_country=pays,
-        tax_receipt_requested=attestation and pays == "BE",
+        donor_country=cleaned_pays or None,
+        tax_receipt_requested=False,
         terms_accepted=True,
         language=langue,
         receipt_reference=ref_clean,
@@ -197,7 +236,13 @@ async def submit_donation_receipt(
             resource_type="donation",
             resource_id=donation.id,
             ip_address=client_ip(request),
-            details={"amount_fcfa": fcfa_int, "method": method.value, "receipt_ref": ref_clean},
+            details={
+                "amount_fcfa": fcfa_int,
+                "method": method.value,
+                "receipt_ref": ref_clean,
+                "anonymous": anonyme,
+                "account_created": account_created,
+            },
         )
         await db.commit()
 
@@ -208,7 +253,12 @@ async def submit_donation_receipt(
         receipt_media_id=asset.id,
         amount_fcfa=fcfa_int,
         amount_eur=eur_equiv,
-        message="Reçu enregistré. Votre don sera confirmé après vérification par le trésorier du COVIDEBA.",
+        account_created=account_created,
+        message=(
+            "Reçu enregistré et compte donateur créé. Votre don sera confirmé après vérification par le trésorier du COVIDEBA."
+            if account_created
+            else "Reçu enregistré. Votre don sera confirmé après vérification par le trésorier du COVIDEBA."
+        ),
     )
 
 
@@ -313,6 +363,20 @@ async def list_donations(
     res = await db.execute(query.order_by(Donation.created_at.desc()).limit(limit).offset(offset))
     items = [DonationOut.model_validate(d) for d in res.scalars().all()]
     return PaginatedResponse(items=items, total=total, limit=limit, offset=offset)
+
+
+@router.get("/my-donations", response_model=list[DonationOut], summary="Lister mes propres dons (donateur connecté)")
+async def list_my_donations(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[DonationOut]:
+    res = await db.execute(
+        select(Donation)
+        .where(Donation.donor_email == current_user.email)
+        .order_by(Donation.created_at.desc())
+        .limit(100)
+    )
+    return [DonationOut.model_validate(d) for d in res.scalars().all()]
 
 
 @router.get("/{donation_id}", response_model=DonationOut, summary="Détail d'un don")
